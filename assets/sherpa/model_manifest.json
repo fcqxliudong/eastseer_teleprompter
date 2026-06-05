@@ -1,0 +1,26 @@
+{
+  "version": "zh-int8-2025-06-30",
+  "packageUrl": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30.tar.bz2",
+  "encoder": "encoder.int8.onnx",
+  "decoder": "decoder.onnx",
+  "joiner": "joiner.int8.onnx",
+  "tokens": "tokens.txt",
+  "files": [
+    {
+      "name": "encoder.int8.onnx",
+      "minSizeBytes": 100000000
+    },
+    {
+      "name": "decoder.onnx",
+      "minSizeBytes": 4000000
+    },
+    {
+      "name": "joiner.int8.onnx",
+      "minSizeBytes": 800000
+    },
+    {
+      "name": "tokens.txt",
+      "minSizeBytes": 10000
+    }
+  ]
+}

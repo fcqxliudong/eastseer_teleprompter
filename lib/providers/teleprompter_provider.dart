@@ -1,0 +1,814 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import '../models/teleprompter_model.dart';
+import '../services/script_aligner.dart';
+import '../services/speech_service.dart';
+import '../services/unified_speech_service.dart';
+
+class TeleprompterProvider extends ChangeNotifier {
+  TeleprompterModel _model = TeleprompterModel();
+  final UnifiedSpeechService _speechService = UnifiedSpeechService();
+  final ScrollController scrollController = ScrollController();
+  String _sessionTranscript = '';
+  bool _isVoiceControlled = false;
+  Timer? _scrollTimer;
+  bool _speechInitialized = false;
+  bool _speechInitializing = false;
+  String? _speechInitError;
+  int _voiceProgress = 0;
+  double _voiceTargetOffset = 0;
+  double _textLayoutWidth = 0;
+  double _scrollTopPadding = 16.0;
+  double _scrollBottomPadding = 16.0;
+  bool _isProgrammaticScroll = false;
+  Timer? _snapScrollTimer;
+  static const double _horizontalPadding = 48.0;
+  static const double _textLineHeight = 1.8;
+
+  // 平滑滚动参数：每帧向目标插值一小步，永不整屏跳转
+  static const double _scrollSmoothing = 0.32;
+  static const double _maxScrollStepPerFrame = 30.0;
+  static const double _minScrollStepPerFrame = 0.4;
+
+  // 识别到的文字停在屏幕上的纵向位置（0=顶，0.5=正中，0.35≈中上部）
+  static const double _readLineAnchorRatio = 0.35;
+
+  // 语音停顿超过该时长则保持画面不动，再次说话才继续滚动
+  static const Duration _voiceHoldAfterSilence = Duration(milliseconds: 700);
+  DateTime _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // 对齐时只取识别文本最近这么多字，避免用累积长文本匹配
+  static const int _recentTailChars = 18;
+
+  static const _fillerWords = [
+    '嗯嗯',
+    '啊啊',
+    '哦哦',
+    '呃呃',
+    '对对对',
+    '好好好',
+    '是是是',
+    '对对',
+    '好好',
+    '是是',
+  ];
+
+  bool get hasSpeechUiError =>
+      _speechInitError != null && _speechInitError!.isNotEmpty;
+
+  TeleprompterModel get model => _model;
+  UnifiedSpeechService get speechService => _speechService;
+  String get recognizedText => _sessionTranscript;
+  bool get isVoiceControlled => _isVoiceControlled;
+  bool get speechInitialized => _speechInitialized;
+  bool get speechInitializing => _speechInitializing;
+  String? get speechInitError => _speechInitError;
+  int get voiceProgress => _voiceProgress;
+  int get totalCleanChars => ScriptAligner.normalize(_model.text).length;
+
+  /// 当前滚动位置占全文比例 0~1
+  double get scrollProgress {
+    if (!scrollController.hasClients) return 0;
+    final max = scrollController.position.maxScrollExtent;
+    if (max <= 0) return 0;
+    return (scrollController.offset / max).clamp(0.0, 1.0);
+  }
+
+  TeleprompterProvider() {
+    scrollController.addListener(_onUserScroll);
+  }
+
+  void _onUserScroll() {
+    if (!scrollController.hasClients) return;
+    if (!_isProgrammaticScroll) {
+      final offset = scrollController.offset;
+      _syncVoiceProgressFromScrollOffset(offset);
+      _voiceTargetOffset = offset;
+      _scheduleSnapAfterUserScroll();
+      notifyListeners();
+    }
+  }
+
+  double _lineHeightPx() => _model.fontSize * _textLineHeight;
+
+  /// 将滚动偏移对齐到整行边界，避免上下边缘切半行。
+  double _snapToLine(double offset, {double? maxOffset}) {
+    if (!scrollController.hasClients) return offset;
+    final max = maxOffset ?? scrollController.position.maxScrollExtent;
+    final lineH = _lineHeightPx();
+    if (lineH <= 1) return offset.clamp(0.0, max);
+
+    final rel = offset - _scrollTopPadding;
+    if (rel <= 0) return 0.0;
+
+    final snapped = _scrollTopPadding + (rel / lineH).round() * lineH;
+    return snapped.clamp(0.0, max);
+  }
+
+  void _scheduleSnapAfterUserScroll() {
+    _snapScrollTimer?.cancel();
+    _snapScrollTimer = Timer(const Duration(milliseconds: 120), () {
+      if (_isProgrammaticScroll || !scrollController.hasClients) return;
+      final current = scrollController.offset;
+      final snapped = _snapToLine(current);
+      if ((snapped - current).abs() < 0.5) return;
+      _withProgrammaticScroll(() {
+        scrollController.jumpTo(snapped);
+      });
+      _syncVoiceProgressFromScrollOffset(snapped);
+      _voiceTargetOffset = snapped;
+      notifyListeners();
+    });
+  }
+
+  /// 拖动进度条或跳转：定位到全文 [ratio] 位置（0=开头，1=末尾）
+  void seekToProgress(double ratio) {
+    if (!scrollController.hasClients || _model.text.isEmpty) return;
+
+    final maxOffset = scrollController.position.maxScrollExtent;
+    final viewportHeight = scrollController.position.viewportDimension;
+    final cleanLen = totalCleanChars;
+    _voiceProgress = cleanLen > 0
+        ? (ratio.clamp(0.0, 1.0) * cleanLen).round().clamp(0, cleanLen)
+        : 0;
+
+    final targetOffset = _scrollOffsetForProgress(
+      _voiceProgress,
+      _model.text,
+      maxOffset,
+      viewportHeight,
+    );
+
+    _withProgrammaticScroll(() {
+      scrollController.jumpTo(targetOffset);
+    });
+    _voiceTargetOffset = targetOffset;
+    _lastVoiceActivity = DateTime.now();
+    notifyListeners();
+  }
+
+  void _syncVoiceProgressFromScrollOffset(double offset) {
+    final fullText = _model.text;
+    if (fullText.isEmpty) return;
+
+    final cleanLen = totalCleanChars;
+    if (cleanLen <= 0) return;
+
+    if (!scrollController.hasClients) {
+      _voiceProgress = 0;
+      return;
+    }
+
+    final maxOffset = scrollController.position.maxScrollExtent;
+    final viewportHeight = scrollController.position.viewportDimension;
+    final centerY = offset + viewportHeight * _readLineAnchorRatio;
+
+    final dyAtEnd = _caretContentDy(cleanLen, fullText);
+    if (dyAtEnd == null || maxOffset <= 0) {
+      _voiceProgress = (offset / maxOffset * cleanLen).round().clamp(0, cleanLen);
+      return;
+    }
+
+    var lo = 0;
+    var hi = cleanLen;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      final dy = _caretContentDy(mid, fullText) ?? 0;
+      if (dy < centerY) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    _voiceProgress = lo.clamp(0, cleanLen);
+  }
+
+  void _withProgrammaticScroll(void Function() action) {
+    _isProgrammaticScroll = true;
+    try {
+      action();
+    } finally {
+      _isProgrammaticScroll = false;
+    }
+  }
+
+  void _bindSpeechCallbacks() {
+    _speechService.onWordRecognized = _onWordRecognized;
+    _speechService.onStartDetected = _onStartDetected;
+    _speechService.onPauseDetected = _onPauseDetected;
+    _speechService.onStopDetected = _onStopDetected;
+    _speechService.onResetDetected = _onResetDetected;
+    _speechService.onSpeechEnd = _onSpeechEnd;
+    _speechService.onSessionReset = _onSessionReset;
+    _speechService.onError = (error) {
+      if (!SpeechService.isBlockingSpeechError(error)) {
+        debugPrint('语音识别临时错误(已忽略): $error');
+        return;
+      }
+      _speechInitError = error;
+      debugPrint('语音识别错误: $error');
+      notifyListeners();
+    };
+  }
+
+  Future<bool> prepareSpeech({
+    required SpeechMode mode,
+    required String scriptText,
+    void Function(double progress, String message)? onModelProgress,
+  }) async {
+    if (_speechInitializing) return _speechInitialized;
+
+    _speechInitializing = true;
+    _speechInitError = null;
+    notifyListeners();
+
+    try {
+      _bindSpeechCallbacks();
+      _speechService.setScriptHotwords(scriptText);
+      await _speechService.setMode(mode);
+      _speechInitialized = false;
+
+      if (mode == SpeechMode.offline) {
+        final modelsReady = await _speechService.ensureOfflineModels(
+          onProgress: onModelProgress,
+        );
+        if (!modelsReady) {
+          _speechInitError = await _speechService.offlineModelStatusMessage;
+          _speechInitialized = false;
+          return false;
+        }
+      }
+
+      final success = await _speechService.initialize();
+      _speechInitialized = success;
+
+      if (success) {
+        _speechInitError = null;
+        debugPrint('语音服务初始化完成, 模式: ${_speechService.currentModeName}');
+      } else {
+        _speechInitError = _speechService.lastError.isNotEmpty
+            ? _speechService.lastError
+            : '语音服务初始化失败';
+        debugPrint('语音服务初始化失败: $_speechInitError');
+      }
+
+      return success;
+    } catch (e) {
+      _speechInitError = e.toString();
+      _speechInitialized = false;
+      debugPrint('语音服务初始化异常: $e');
+      return false;
+    } finally {
+      _speechInitializing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> ensureSpeechInitialized() async {
+    if (_speechInitialized) return true;
+    return prepareSpeech(mode: _speechService.mode, scriptText: _model.text);
+  }
+
+  Future<void> startListeningForCommands() async {
+    if (!_speechInitialized) {
+      await ensureSpeechInitialized();
+    }
+    if (_speechInitialized && !_speechService.isListening) {
+      debugPrint('开始监听语音指令...');
+      await _speechService.startListening();
+    }
+  }
+
+  void updateLayout({
+    required double textWidth,
+    required double viewportHeight,
+  }) {
+    final topPad = viewportHeight * 0.5;
+    if ((textWidth - _textLayoutWidth).abs() < 1 &&
+        (_scrollTopPadding - topPad).abs() < 1) {
+      return;
+    }
+    _textLayoutWidth = textWidth;
+    _scrollTopPadding = topPad;
+    _scrollBottomPadding = topPad;
+    if (_voiceProgress > 0) {
+      _refreshScrollTarget();
+    }
+  }
+
+  String _removeFillerWords(String text) {
+    String result = text;
+    for (final filler in _fillerWords) {
+      result = result.replaceAll(filler, '');
+    }
+    return result;
+  }
+
+  /// 取识别文本最后 [maxChars] 个字符，作为「最近说的内容」。
+  String _recentTail(String text, int maxChars) {
+    final t = text.trim();
+    if (t.length <= maxChars) return t;
+    return t.substring(t.length - maxChars);
+  }
+
+  void _onWordRecognized(String transcript) {
+    if (!_model.isPlaying || _model.playMode != PlayMode.voiceControlled) {
+      return;
+    }
+
+    final cleaned = _removeFillerWords(transcript);
+    if (cleaned.isEmpty) return;
+
+    _sessionTranscript = cleaned;
+
+    final fullText = _model.text;
+    if (fullText.isEmpty) return;
+
+    // 只用最近说的一小段去定位当前位置；用累积长文本匹配既慢又会跳位
+    final recent = _recentTail(cleaned, _recentTailChars);
+    final progress = ScriptAligner.align(recent, fullText, _voiceProgress);
+    if (progress <= _voiceProgress) {
+      debugPrint('语音对齐未前进: "$cleaned" @$_voiceProgress');
+      return;
+    }
+
+    // 识别到的位置必须在当前屏幕（可视范围）内，否则视为误匹配，不追。
+    if (!_isProgressOnScreen(progress, fullText)) {
+      debugPrint('识别位置不在当前屏幕内，忽略: progress=$progress');
+      return;
+    }
+
+    _voiceProgress = progress;
+    _lastVoiceActivity = DateTime.now();
+    debugPrint(
+      '语音对齐: 用于匹配="$recent" 进度=$progress/${ScriptAligner.normalize(fullText).length}',
+    );
+
+    // 只更新目标位置，实际滚动交给 60fps 定时器平滑插值
+    _refreshScrollTarget();
+    notifyListeners();
+  }
+
+  /// 判断某进度对应的文字是否落在当前可视屏幕内（含少量缓冲）。
+  bool _isProgressOnScreen(int progress, String fullText) {
+    if (!scrollController.hasClients) return true;
+
+    final dy = _caretContentDy(progress, fullText);
+    if (dy == null) return true;
+
+    final currentOffset = scrollController.offset;
+    final viewportHeight = scrollController.position.viewportDimension;
+    final margin = viewportHeight * 0.25;
+
+    return dy >= currentOffset - margin &&
+        dy <= currentOffset + viewportHeight + margin;
+  }
+
+  void _refreshScrollTarget() {
+    void update() {
+      if (!scrollController.hasClients) return;
+
+      final fullText = _model.text;
+      if (fullText.isEmpty) return;
+
+      final maxOffset = scrollController.position.maxScrollExtent;
+      final viewportHeight = scrollController.position.viewportDimension;
+
+      _voiceTargetOffset = _scrollOffsetForProgress(
+        _voiceProgress,
+        fullText,
+        maxOffset,
+        viewportHeight,
+      );
+    }
+
+    if (scrollController.hasClients) {
+      update();
+    } else {
+      SchedulerBinding.instance.addPostFrameCallback((_) => update());
+    }
+  }
+
+  double _scrollOffsetForProgress(
+    int cleanProgress,
+    String fullText,
+    double maxOffset,
+    double viewportHeight,
+  ) {
+    if (cleanProgress <= 0) return 0;
+
+    final dy = _caretContentDy(cleanProgress, fullText);
+    if (dy == null) {
+      final cleanLen = ScriptAligner.normalize(fullText).length;
+      if (cleanLen == 0) return 0;
+      final ratio = cleanProgress / cleanLen;
+      return (maxOffset * ratio - viewportHeight * _readLineAnchorRatio)
+          .clamp(0.0, maxOffset);
+    }
+
+    // 让识别到的文字停在中上部（比正中略靠上，便于往下看稿）
+    final target = dy - viewportHeight * _readLineAnchorRatio;
+    return _snapToLine(target.clamp(0.0, maxOffset), maxOffset: maxOffset);
+  }
+
+  /// 计算某进度对应文字在滚动内容坐标系中的纵向位置（含上边距）。
+  /// 布局宽度未知时返回 null。
+  double? _caretContentDy(int cleanProgress, String fullText) {
+    if (cleanProgress <= 0) return 0;
+
+    final layoutWidth = _effectiveLayoutWidth();
+    if (layoutWidth <= 0) return null;
+
+    final originalIndex = _mapCleanIndexToOriginal(fullText, cleanProgress);
+    final textPainter = TextPainter(
+      text: TextSpan(
+        text: fullText,
+        style: TextStyle(
+          fontSize: _model.fontSize,
+          height: _textLineHeight,
+          fontWeight: FontWeight.normal,
+        ),
+      ),
+      textAlign: TextAlign.center,
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: layoutWidth);
+
+    final caretOffset = textPainter.getOffsetForCaret(
+      TextPosition(offset: originalIndex.clamp(0, fullText.length)),
+      Rect.zero,
+    );
+
+    return caretOffset.dy + _scrollTopPadding;
+  }
+
+  double _effectiveLayoutWidth() {
+    if (_textLayoutWidth > 0) {
+      return _textLayoutWidth - _horizontalPadding;
+    }
+    if (scrollController.hasClients) {
+      return scrollController.position.viewportDimension - _horizontalPadding;
+    }
+    return 0;
+  }
+
+  int _mapCleanIndexToOriginal(String text, int cleanIndex) {
+    if (cleanIndex <= 0) return 0;
+
+    int cleanCount = 0;
+    for (int i = 0; i < text.length; i++) {
+      if (_isCleanChar(text[i])) {
+        cleanCount++;
+        if (cleanCount >= cleanIndex) {
+          return i + 1;
+        }
+      }
+    }
+    return text.length;
+  }
+
+  bool _isCleanChar(String char) {
+    return RegExp(r'[\u4e00-\u9fa5a-zA-Z0-9]').hasMatch(char);
+  }
+
+  void _applyScrollStep() {
+    if (!scrollController.hasClients || !_model.isPlaying) return;
+
+    final maxOffset = scrollController.position.maxScrollExtent;
+    final currentOffset = scrollController.offset;
+    final diff = _voiceTargetOffset - currentOffset;
+
+    if (diff.abs() < _minScrollStepPerFrame) return;
+
+    final lineH = _lineHeightPx();
+    if (diff.abs() <= lineH * 0.4) {
+      final snapped = _snapToLine(_voiceTargetOffset);
+      _withProgrammaticScroll(() {
+        scrollController.jumpTo(snapped);
+      });
+      return;
+    }
+
+    // 距离越远步子越大，但封顶在 _maxScrollStepPerFrame，
+    // 60fps 下逐帧推进 = 平滑滚动，绝不整屏跳转、绝不冲太快
+    const maxStep = _maxScrollStepPerFrame;
+    double step = diff * _scrollSmoothing;
+    if (step > maxStep) step = maxStep;
+    if (step < -maxStep) step = -maxStep;
+    if (step.abs() < _minScrollStepPerFrame) {
+      step = diff.isNegative ? -_minScrollStepPerFrame : _minScrollStepPerFrame;
+    }
+
+    final newOffset = (currentOffset + step).clamp(0.0, maxOffset);
+    _withProgrammaticScroll(() {
+      scrollController.jumpTo(newOffset);
+    });
+  }
+
+  void _onStartDetected() {
+    debugPrint('>>> 检测到指令: 开始播放');
+    if (!_model.isPlaying) {
+      _model = _model.copyWith(playMode: PlayMode.voiceControlled);
+      _isVoiceControlled = true;
+      startPlaying();
+    }
+  }
+
+  void _onPauseDetected() {
+    debugPrint('>>> 检测到指令: 暂停播放');
+    if (_model.isPlaying) {
+      _pausePlaying();
+    } else {
+      _model = _model.copyWith(playMode: PlayMode.voiceControlled);
+      _isVoiceControlled = true;
+      _resumePlaying();
+    }
+  }
+
+  void _onStopDetected() {
+    debugPrint('>>> 检测到指令: 停止播放');
+    if (_model.isPlaying) {
+      stopPlaying();
+    }
+  }
+
+  void _onResetDetected() {
+    debugPrint('>>> 检测到指令: 重新播放');
+    _sessionTranscript = '';
+    _voiceProgress = 0;
+    _voiceTargetOffset = 0;
+    _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
+    _model = _model.copyWith(
+      playMode: PlayMode.voiceControlled,
+      isPlaying: true,
+    );
+    _isVoiceControlled = true;
+
+    if (scrollController.hasClients) {
+      _withProgrammaticScroll(() {
+        scrollController.jumpTo(0);
+      });
+    }
+    _startContinuousScroll();
+    notifyListeners();
+  }
+
+  void _onSpeechEnd() {
+    debugPrint('语音结束, isVoiceControlled=$_isVoiceControlled');
+    _sessionTranscript = '';
+    // 在线连续监听由 UnifiedSpeechService 延迟重启，此处不再立即 startListening，
+    // 避免 error_client 死循环导致闪退。
+  }
+
+  void _onSessionReset() {
+    debugPrint('语音识别会话分段重置, 保留进度=$_voiceProgress');
+    _sessionTranscript = '';
+  }
+
+  void setText(String text) {
+    _model = _model.copyWith(text: text);
+    _sessionTranscript = '';
+    _voiceProgress = 0;
+    _voiceTargetOffset = 0;
+    _speechService.setScriptHotwords(text);
+    notifyListeners();
+  }
+
+  void setFontSize(double size) {
+    _model = _model.copyWith(fontSize: size);
+    if (_voiceProgress > 0) {
+      _refreshScrollTarget();
+    }
+    notifyListeners();
+  }
+
+  void setScrollSpeed(double speed) {
+    _model = _model.copyWith(scrollSpeed: speed);
+    notifyListeners();
+  }
+
+  void toggleMirror() {
+    _model = _model.copyWith(isMirrored: !_model.isMirrored);
+    notifyListeners();
+  }
+
+  void setMirror(bool value) {
+    _model = _model.copyWith(isMirrored: value);
+    notifyListeners();
+  }
+
+  void setTextColor(Color color) {
+    _model = _model.copyWith(textColor: color);
+    notifyListeners();
+  }
+
+  void setBackgroundColor(Color color) {
+    _model = _model.copyWith(backgroundColor: color);
+    notifyListeners();
+  }
+
+  void setPlayMode(PlayMode mode) {
+    _model = _model.copyWith(playMode: mode);
+    notifyListeners();
+  }
+
+  void _startContinuousScroll() {
+    _scrollTimer?.cancel();
+
+    _scrollTimer = Timer.periodic(const Duration(milliseconds: 16), (timer) {
+      if (!scrollController.hasClients || !_model.isPlaying) {
+        timer.cancel();
+        return;
+      }
+
+      final maxOffset = scrollController.position.maxScrollExtent;
+      final currentOffset = scrollController.offset;
+
+      if (currentOffset >= maxOffset &&
+          _model.playMode != PlayMode.voiceControlled) {
+        timer.cancel();
+        _model = _model.copyWith(isPlaying: false);
+        notifyListeners();
+        return;
+      }
+
+      if (_model.playMode == PlayMode.voiceControlled) {
+        if (_voiceProgress > 0 && _voiceTargetOffset == 0) {
+          _refreshScrollTarget();
+        }
+        final silent =
+            DateTime.now().difference(_lastVoiceActivity) >
+            _voiceHoldAfterSilence;
+        // 说话中（含说完后的短暂缓动）才滚动；停顿则保持画面不动
+        if (!silent) {
+          _applyScrollStep();
+        }
+      } else {
+        final basePixelsPerFrame = _model.scrollSpeed * 30 / 60;
+        final newOffset = (currentOffset + basePixelsPerFrame).clamp(
+          0.0,
+          maxOffset,
+        );
+        _withProgrammaticScroll(() {
+          scrollController.jumpTo(newOffset);
+        });
+      }
+    });
+  }
+
+  void _stopScroll() {
+    _scrollTimer?.cancel();
+    _scrollTimer = null;
+  }
+
+  void scrollUp() {
+    if (!scrollController.hasClients) return;
+    final currentOffset = scrollController.offset;
+    final newOffset = (currentOffset - _model.fontSize * 2).clamp(
+      0.0,
+      scrollController.position.maxScrollExtent,
+    );
+    scrollController.animateTo(
+      newOffset,
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOut,
+    );
+  }
+
+  void scrollDown() {
+    if (!scrollController.hasClients) return;
+    final currentOffset = scrollController.offset;
+    final newOffset = (currentOffset + _model.fontSize * 2).clamp(
+      0.0,
+      scrollController.position.maxScrollExtent,
+    );
+    scrollController.animateTo(
+      newOffset,
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOut,
+    );
+  }
+
+  /// 硬件翻页：向上整屏，并同步语音识别锚点。
+  void pageScrollUp() {
+    _pageScrollBy(-_pageScrollStep());
+  }
+
+  /// 硬件翻页：向下整屏，并同步语音识别锚点。
+  void pageScrollDown() {
+    _pageScrollBy(_pageScrollStep());
+  }
+
+  double _pageScrollStep() {
+    if (!scrollController.hasClients) return _lineHeightPx() * 4;
+    final viewport = scrollController.position.viewportDimension;
+    final lineH = _lineHeightPx();
+    final linesPerPage = (viewport / lineH).floor().clamp(1, 500);
+    return linesPerPage * lineH;
+  }
+
+  void _pageScrollBy(double delta) {
+    if (!scrollController.hasClients) return;
+
+    final maxOffset = scrollController.position.maxScrollExtent;
+    final viewportHeight = scrollController.position.viewportDimension;
+    final rawOffset =
+        (scrollController.offset + delta).clamp(0.0, maxOffset);
+    final newOffset = _snapToLine(rawOffset, maxOffset: maxOffset);
+
+    _withProgrammaticScroll(() {
+      scrollController.jumpTo(newOffset);
+    });
+    _syncVoiceProgressFromScrollOffset(newOffset);
+    _voiceTargetOffset = _scrollOffsetForProgress(
+      _voiceProgress,
+      _model.text,
+      maxOffset,
+      viewportHeight,
+    );
+    _lastVoiceActivity = DateTime.now();
+    notifyListeners();
+  }
+
+  Future<void> startPlaying() async {
+    debugPrint('>>> startPlaying, playMode=${_model.playMode}');
+
+    _model = _model.copyWith(isPlaying: true);
+    _sessionTranscript = '';
+    _voiceProgress = 0;
+    _voiceTargetOffset = 0;
+    _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
+    notifyListeners();
+
+    if (scrollController.hasClients) {
+      _withProgrammaticScroll(() {
+        scrollController.jumpTo(0);
+      });
+    }
+
+    if (_model.playMode == PlayMode.voiceControlled) {
+      _isVoiceControlled = true;
+      await _speechService.startListening();
+    }
+
+    _startContinuousScroll();
+  }
+
+  void _pausePlaying() {
+    debugPrint('>>> _pausePlaying');
+    _stopScroll();
+    _model = _model.copyWith(isPlaying: false);
+    notifyListeners();
+  }
+
+  void _resumePlaying() {
+    debugPrint('>>> _resumePlaying');
+    _model = _model.copyWith(isPlaying: true);
+    _startContinuousScroll();
+    notifyListeners();
+  }
+
+  Future<void> stopPlaying() async {
+    debugPrint('>>> stopPlaying');
+    _model = _model.copyWith(isPlaying: false);
+    _isVoiceControlled = false;
+    _stopScroll();
+    notifyListeners();
+
+    await _speechService.stopListening();
+  }
+
+  Future<void> togglePlay() async {
+    if (_model.isPlaying) {
+      await stopPlaying();
+    } else {
+      await startPlaying();
+    }
+  }
+
+  void reset() {
+    _stopScroll();
+    _model = _model.copyWith(isPlaying: false);
+    _sessionTranscript = '';
+    _isVoiceControlled = false;
+    _voiceProgress = 0;
+    _voiceTargetOffset = 0;
+    _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
+    if (scrollController.hasClients) {
+      _withProgrammaticScroll(() {
+        scrollController.jumpTo(0);
+      });
+    }
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _scrollTimer?.cancel();
+    _snapScrollTimer?.cancel();
+    scrollController.removeListener(_onUserScroll);
+    _speechService.dispose();
+    scrollController.dispose();
+    super.dispose();
+  }
+}
