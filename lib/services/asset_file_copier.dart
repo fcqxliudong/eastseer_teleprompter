@@ -2,7 +2,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// 大体积 assets 通过 Android 原生流式复制，避免 Dart 堆 OOM 闪退。
+/// 大体积 assets 通过原生流式复制，避免 Dart 堆 OOM 闪退。
 class AssetFileCopier {
   AssetFileCopier._();
 
@@ -14,7 +14,7 @@ class AssetFileCopier {
     required String destPath,
     required int minSizeBytes,
   }) async {
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isIOS) {
       try {
         final ok = await _channel.invokeMethod<bool>('copyAsset', {
           'assetPath': assetPath,
@@ -39,7 +39,7 @@ class AssetFileCopier {
   }
 
   static Future<bool> assetExists(String assetPath) async {
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isIOS) {
       try {
         final exists = await _channel.invokeMethod<bool>('assetExists', {
           'assetPath': assetPath,

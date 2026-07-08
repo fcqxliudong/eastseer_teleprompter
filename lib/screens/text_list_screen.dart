@@ -173,10 +173,12 @@ class _TextListScreenState extends State<TextListScreen> {
     showModalBottomSheet(
       context: context,
       builder: (context) => StatefulBuilder(
-        builder: (context, setSheetState) => Container(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+        builder: (context, setSheetState) => Material(
+          color: Theme.of(context).bottomSheetTheme.backgroundColor,
+          child: Container(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
@@ -257,6 +259,7 @@ class _TextListScreenState extends State<TextListScreen> {
               ),
             ],
           ),
+        ),
         ),
       ),
     );

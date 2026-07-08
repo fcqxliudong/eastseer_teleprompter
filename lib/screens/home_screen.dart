@@ -1,9 +1,11 @@
 import 'dart:io';
 import 'dart:convert';
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:gbk_codec/gbk_codec.dart';
 import '../models/teleprompter_model.dart';
 import '../models/text_item.dart';
@@ -124,8 +126,12 @@ class _HomeScreenState extends State<HomeScreen> {
         
         for (int i = 0; i < result.files.length; i++) {
           final fileResult = result.files[i];
-          final file = File(fileResult.path!);
-          final bytes = await file.readAsBytes();
+          final Uint8List? bytes = fileResult.bytes ??
+              (fileResult.path != null
+                  ? await File(fileResult.path!).readAsBytes()
+                  : null);
+          if (bytes == null || bytes.isEmpty) continue;
+
           final fileName = fileResult.name.replaceAll('.txt', '').replaceAll('.text', '');
           
           String content = '';
@@ -207,6 +213,22 @@ class _HomeScreenState extends State<HomeScreen> {
     provider.setPlayMode(_playMode);
 
     if (_playMode == PlayMode.voiceControlled) {
+      final micStatus = await Permission.microphone.request();
+      if (!micStatus.isGranted) {
+        if (!mounted) return;
+        if (micStatus.isPermanentlyDenied) {
+          _showMicPermanentlyDeniedDialog();
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('请授予麦克风权限以使用语音控制'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
+      }
+
       final prepared = await _prepareSpeechService(provider);
       if (!prepared) return;
     } else {
@@ -394,13 +416,21 @@ class _HomeScreenState extends State<HomeScreen> {
         ? '文本 ${DateTime.now().month}-${DateTime.now().day}'
         : _titleController.text.trim();
 
+    DateTime createdAt = DateTime.now();
+    if (_editingId != null) {
+      for (final item in _savedTexts) {
+        if (item.id == _editingId) {
+          createdAt = item.createdAt;
+          break;
+        }
+      }
+    }
+
     final textItem = TextItem(
       id: _editingId ?? DateTime.now().millisecondsSinceEpoch.toString(),
       title: title,
       content: _textController.text,
-      createdAt: _editingId != null
-          ? _savedTexts.firstWhere((t) => t.id == _editingId).createdAt
-          : DateTime.now(),
+      createdAt: createdAt,
       updatedAt: DateTime.now(),
     );
 
@@ -669,8 +699,43 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _showMicPermanentlyDeniedDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.mic_off, color: Colors.orange),
+            SizedBox(width: 8),
+            Text('麦克风权限被禁用'),
+          ],
+        ),
+        content: const Text(
+          '麦克风权限已被永久拒绝，需要在系统设置中手动开启。\n\n'
+          'iOS：设置 → 隐私与安全性 → 麦克风 → 东方提词\n'
+          'Android：设置 → 应用 → 东方提词 → 权限 → 麦克风',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(context);
+              openAppSettings();
+            },
+            child: const Text('去设置'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildMirrorToggle() {
-    return SwitchListTile(
+    return Material(
+      color: Colors.transparent,
+      child: SwitchListTile(
       title: const Text('镜像模式'),
       subtitle: const Text('文字水平翻转，配合反射板使用'),
       secondary: const Icon(Icons.flip),
@@ -680,6 +745,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _isMirrored = value;
         });
       },
+      ),
     );
   }
 

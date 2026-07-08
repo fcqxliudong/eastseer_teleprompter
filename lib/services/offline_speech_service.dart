@@ -25,10 +25,12 @@ class OfflineSpeechService {
 
   static const int _maxTranscriptLength = 80;
   static const int _maxDecodeStepsPerBatch = 6;
+  static const int _maxPendingSamples = 16000 * 5;
   static const Duration _decodeInterval = Duration(milliseconds: 120);
 
   Function(String)? onWordRecognized;
   Function()? onStartDetected;
+  Function()? onResumeDetected;
   Function()? onPauseDetected;
   Function()? onStopDetected;
   Function()? onResetDetected;
@@ -116,16 +118,16 @@ class OfflineSpeechService {
     }
   }
 
-  Future<void> startListening() async {
+  Future<bool> startListening() async {
     if (!_isInitialized) {
       final success = await initialize();
       if (!success) {
         onError?.call(_lastError.isNotEmpty ? _lastError : '离线语音识别初始化失败');
-        return;
+        return false;
       }
     }
 
-    if (_isListening) return;
+    if (_isListening) return true;
 
     try {
       _isListening = true;
@@ -150,10 +152,12 @@ class OfflineSpeechService {
       );
 
       debugPrint('开始离线语音监听...');
+      return true;
     } catch (e) {
       debugPrint('离线语音监听启动失败: $e');
       _isListening = false;
       onError?.call('启动监听失败: $e');
+      return false;
     }
   }
 
@@ -169,6 +173,12 @@ class OfflineSpeechService {
     if (samples.isEmpty) return;
 
     _pendingSamples.addAll(samples);
+    if (_pendingSamples.length > _maxPendingSamples) {
+      _pendingSamples.removeRange(
+        0,
+        _pendingSamples.length - _maxPendingSamples,
+      );
+    }
 
     if (_decodeTimer?.isActive ?? false) return;
     _decodeTimer = Timer(_decodeInterval, _processPendingAudio);
@@ -245,7 +255,7 @@ class OfflineSpeechService {
     }
 
     if (_checkExactCommand(words, '继续播放')) {
-      onStartDetected?.call();
+      onResumeDetected?.call();
       _lastRecognizedWords = words;
       return;
     }

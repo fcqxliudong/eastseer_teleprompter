@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:permission_handler/permission_handler.dart';
 import '../models/teleprompter_model.dart';
 import '../services/script_aligner.dart';
 import '../services/speech_service.dart';
@@ -16,11 +17,12 @@ class TeleprompterProvider extends ChangeNotifier {
   bool _speechInitialized = false;
   bool _speechInitializing = false;
   String? _speechInitError;
+  bool _disposed = false;
+  Completer<bool>? _prepareCompleter;
   int _voiceProgress = 0;
   double _voiceTargetOffset = 0;
   double _textLayoutWidth = 0;
   double _scrollTopPadding = 16.0;
-  double _scrollBottomPadding = 16.0;
   bool _isProgrammaticScroll = false;
   Timer? _snapScrollTimer;
   static const double _horizontalPadding = 48.0;
@@ -77,6 +79,19 @@ class TeleprompterProvider extends ChangeNotifier {
 
   TeleprompterProvider() {
     scrollController.addListener(_onUserScroll);
+  }
+
+  void _safeNotifyListeners() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) {
+      super.notifyListeners();
+    }
   }
 
   void _onUserScroll() {
@@ -196,19 +211,21 @@ class TeleprompterProvider extends ChangeNotifier {
   void _bindSpeechCallbacks() {
     _speechService.onWordRecognized = _onWordRecognized;
     _speechService.onStartDetected = _onStartDetected;
+    _speechService.onResumeDetected = _onResumeDetected;
     _speechService.onPauseDetected = _onPauseDetected;
     _speechService.onStopDetected = _onStopDetected;
     _speechService.onResetDetected = _onResetDetected;
     _speechService.onSpeechEnd = _onSpeechEnd;
     _speechService.onSessionReset = _onSessionReset;
     _speechService.onError = (error) {
+      if (_disposed) return;
       if (!SpeechService.isBlockingSpeechError(error)) {
         debugPrint('语音识别临时错误(已忽略): $error');
         return;
       }
       _speechInitError = error;
       debugPrint('语音识别错误: $error');
-      notifyListeners();
+      _safeNotifyListeners();
     };
   }
 
@@ -217,8 +234,11 @@ class TeleprompterProvider extends ChangeNotifier {
     required String scriptText,
     void Function(double progress, String message)? onModelProgress,
   }) async {
-    if (_speechInitializing) return _speechInitialized;
+    if (_speechInitializing) {
+      return _prepareCompleter?.future ?? Future.value(_speechInitialized);
+    }
 
+    _prepareCompleter = Completer<bool>();
     _speechInitializing = true;
     _speechInitError = null;
     notifyListeners();
@@ -236,6 +256,7 @@ class TeleprompterProvider extends ChangeNotifier {
         if (!modelsReady) {
           _speechInitError = await _speechService.offlineModelStatusMessage;
           _speechInitialized = false;
+          _prepareCompleter!.complete(false);
           return false;
         }
       }
@@ -253,15 +274,18 @@ class TeleprompterProvider extends ChangeNotifier {
         debugPrint('语音服务初始化失败: $_speechInitError');
       }
 
+      _prepareCompleter!.complete(success);
       return success;
     } catch (e) {
       _speechInitError = e.toString();
       _speechInitialized = false;
       debugPrint('语音服务初始化异常: $e');
+      _prepareCompleter!.complete(false);
       return false;
     } finally {
       _speechInitializing = false;
-      notifyListeners();
+      _prepareCompleter = null;
+      _safeNotifyListeners();
     }
   }
 
@@ -270,14 +294,35 @@ class TeleprompterProvider extends ChangeNotifier {
     return prepareSpeech(mode: _speechService.mode, scriptText: _model.text);
   }
 
-  Future<void> startListeningForCommands() async {
+  Future<bool> _ensureMicGranted() async {
+    var status = await Permission.microphone.status;
+    if (!status.isGranted && !status.isPermanentlyDenied) {
+      status = await Permission.microphone.request();
+    }
+    return status.isGranted;
+  }
+
+  Future<bool> startListeningForCommands() async {
+    if (_disposed) return false;
+    final granted = await _ensureMicGranted();
+    debugPrint('startListeningForCommands: micGranted=$granted');
+    if (!granted) {
+      debugPrint('麦克风权限未授予，跳过监听以避免 SIGKILL');
+      return false;
+    }
     if (!_speechInitialized) {
       await ensureSpeechInitialized();
     }
     if (_speechInitialized && !_speechService.isListening) {
-      debugPrint('开始监听语音指令...');
-      await _speechService.startListening();
+      try {
+        debugPrint('开始监听语音指令...');
+        return await _speechService.startListening();
+      } catch (e) {
+        debugPrint('启动语音监听失败(已拦截): $e');
+        return false;
+      }
     }
+    return _speechService.isListening;
   }
 
   void updateLayout({
@@ -291,7 +336,6 @@ class TeleprompterProvider extends ChangeNotifier {
     }
     _textLayoutWidth = textWidth;
     _scrollTopPadding = topPad;
-    _scrollBottomPadding = topPad;
     if (_voiceProgress > 0) {
       _refreshScrollTarget();
     }
@@ -313,7 +357,7 @@ class TeleprompterProvider extends ChangeNotifier {
   }
 
   void _onWordRecognized(String transcript) {
-    if (!_model.isPlaying || _model.playMode != PlayMode.voiceControlled) {
+    if (_disposed || !_model.isPlaying || _model.playMode != PlayMode.voiceControlled) {
       return;
     }
 
@@ -506,33 +550,43 @@ class TeleprompterProvider extends ChangeNotifier {
   }
 
   void _onStartDetected() {
+    if (_disposed) return;
     debugPrint('>>> 检测到指令: 开始播放');
     if (!_model.isPlaying) {
       _model = _model.copyWith(playMode: PlayMode.voiceControlled);
       _isVoiceControlled = true;
-      startPlaying();
+      startPlaying(resetProgress: true);
     }
   }
 
-  void _onPauseDetected() {
-    debugPrint('>>> 检测到指令: 暂停播放');
-    if (_model.isPlaying) {
-      _pausePlaying();
-    } else {
+  void _onResumeDetected() {
+    if (_disposed) return;
+    debugPrint('>>> 检测到指令: 继续播放');
+    if (!_model.isPlaying) {
       _model = _model.copyWith(playMode: PlayMode.voiceControlled);
       _isVoiceControlled = true;
       _resumePlaying();
     }
   }
 
+  void _onPauseDetected() {
+    if (_disposed) return;
+    debugPrint('>>> 检测到指令: 暂停播放');
+    if (_model.isPlaying) {
+      _pausePlaying();
+    }
+  }
+
   void _onStopDetected() {
+    if (_disposed) return;
     debugPrint('>>> 检测到指令: 停止播放');
     if (_model.isPlaying) {
-      stopPlaying();
+      _pausePlayback();
     }
   }
 
   void _onResetDetected() {
+    if (_disposed) return;
     debugPrint('>>> 检测到指令: 重新播放');
     _sessionTranscript = '';
     _voiceProgress = 0;
@@ -624,11 +678,10 @@ class TeleprompterProvider extends ChangeNotifier {
       final maxOffset = scrollController.position.maxScrollExtent;
       final currentOffset = scrollController.offset;
 
-      if (currentOffset >= maxOffset &&
-          _model.playMode != PlayMode.voiceControlled) {
+      if (currentOffset >= maxOffset) {
         timer.cancel();
         _model = _model.copyWith(isPlaying: false);
-        notifyListeners();
+        _safeNotifyListeners();
         return;
       }
 
@@ -730,67 +783,95 @@ class TeleprompterProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> startPlaying() async {
-    debugPrint('>>> startPlaying, playMode=${_model.playMode}');
+  Future<bool> startPlaying({bool resetProgress = true}) async {
+    debugPrint('>>> startPlaying, playMode=${_model.playMode}, reset=$resetProgress');
+
+    if (_model.playMode == PlayMode.voiceControlled) {
+      final granted = await _ensureMicGranted();
+      final micStatus = await Permission.microphone.status;
+      debugPrint('startPlaying: mic=$micStatus');
+      if (!granted) {
+        debugPrint('麦克风权限不可用，禁止启动语音监听');
+        return false;
+      }
+    }
 
     _model = _model.copyWith(isPlaying: true);
-    _sessionTranscript = '';
-    _voiceProgress = 0;
-    _voiceTargetOffset = 0;
-    _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
-    notifyListeners();
-
-    if (scrollController.hasClients) {
-      _withProgrammaticScroll(() {
-        scrollController.jumpTo(0);
-      });
+    if (resetProgress) {
+      _sessionTranscript = '';
+      _voiceProgress = 0;
+      _voiceTargetOffset = 0;
+      _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
+      if (scrollController.hasClients) {
+        _withProgrammaticScroll(() {
+          scrollController.jumpTo(0);
+        });
+      }
     }
+    _safeNotifyListeners();
 
     if (_model.playMode == PlayMode.voiceControlled) {
       _isVoiceControlled = true;
-      await _speechService.startListening();
+      try {
+        if (!_speechService.isListening) {
+          await _speechService.startListening();
+        }
+      } catch (e) {
+        debugPrint('语音监听启动失败(已拦截): $e');
+      }
     }
 
     _startContinuousScroll();
+    return true;
   }
 
   void _pausePlaying() {
     debugPrint('>>> _pausePlaying');
+    _pausePlayback();
+  }
+
+  void _pausePlayback() {
     _stopScroll();
     _model = _model.copyWith(isPlaying: false);
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   void _resumePlaying() {
     debugPrint('>>> _resumePlaying');
     _model = _model.copyWith(isPlaying: true);
+    _lastVoiceActivity = DateTime.now();
     _startContinuousScroll();
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
+  /// 暂停播放但保留语音指令监听（语音模式下）。
   Future<void> stopPlaying() async {
     debugPrint('>>> stopPlaying');
-    _model = _model.copyWith(isPlaying: false);
-    _isVoiceControlled = false;
-    _stopScroll();
-    notifyListeners();
+    _pausePlayback();
+    _isVoiceControlled = _model.playMode == PlayMode.voiceControlled;
+  }
 
+  /// 离开提词页时完全关闭语音监听。
+  Future<void> exitTeleprompter() async {
+    debugPrint('>>> exitTeleprompter');
+    _pausePlayback();
+    _isVoiceControlled = false;
     await _speechService.stopListening();
   }
 
-  Future<void> togglePlay() async {
+  Future<bool> togglePlay() async {
     if (_model.isPlaying) {
       await stopPlaying();
-    } else {
-      await startPlaying();
+      return true;
     }
+    return startPlaying(resetProgress: true);
   }
 
   void reset() {
     _stopScroll();
     _model = _model.copyWith(isPlaying: false);
     _sessionTranscript = '';
-    _isVoiceControlled = false;
+    _isVoiceControlled = _model.playMode == PlayMode.voiceControlled;
     _voiceProgress = 0;
     _voiceTargetOffset = 0;
     _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
@@ -799,15 +880,16 @@ class TeleprompterProvider extends ChangeNotifier {
         scrollController.jumpTo(0);
       });
     }
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _scrollTimer?.cancel();
     _snapScrollTimer?.cancel();
     scrollController.removeListener(_onUserScroll);
-    _speechService.dispose();
+    unawaited(_speechService.disposeAsync());
     scrollController.dispose();
     super.dispose();
   }

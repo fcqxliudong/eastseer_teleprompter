@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -259,6 +258,7 @@ class SherpaModelManager {
 
     final assetPath = 'assets/sherpa/${spec.name}';
     final useNativeCopy = Platform.isAndroid ||
+        Platform.isIOS ||
         spec.minSizeBytes >= AssetFileCopier.largeFileThreshold;
 
     if (useNativeCopy) {
@@ -349,11 +349,15 @@ class SherpaModelManager {
       }
 
       final totalBytes = response.contentLength ?? 0;
-      final chunks = <int>[];
+      final tempFile = File('$dir/_download.tmp');
+      if (await tempFile.exists()) {
+        await tempFile.delete();
+      }
+      final sink = tempFile.openWrite();
       var received = 0;
 
       await for (final chunk in response.stream) {
-        chunks.addAll(chunk);
+        sink.add(chunk);
         received += chunk.length;
         if (totalBytes > 0) {
           final ratio = 0.1 + (received / totalBytes) * 0.55;
@@ -363,9 +367,11 @@ class SherpaModelManager {
           );
         }
       }
+      await sink.close();
 
       onProgress?.call(0.7, '解压模型文件...');
-      final compressed = Uint8List.fromList(chunks);
+      final compressed = await tempFile.readAsBytes();
+      await tempFile.delete();
       final decompressed = BZip2Decoder().decodeBytes(compressed);
       final archive = TarDecoder().decodeBytes(decompressed);
 

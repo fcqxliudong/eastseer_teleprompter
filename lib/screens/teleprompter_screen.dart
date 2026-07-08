@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -16,11 +17,19 @@ class TeleprompterScreen extends StatefulWidget {
 
 class _TeleprompterScreenState extends State<TeleprompterScreen> {
   bool _showControls = true;
+  bool _wasPlaying = false;
   double _fontSize = 48.0;
   double _scrollSpeed = 1.0;
   Timer? _hideControlsTimer;
   static const Duration _autoHideDelay = Duration(seconds: 3);
   final _hardwareScroll = HardwareScrollService.instance;
+  TeleprompterProvider? _provider;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _provider ??= context.read<TeleprompterProvider>();
+  }
 
   @override
   void initState() {
@@ -32,18 +41,19 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _hardwareScroll.setEnabled(true);
 
-      final provider = context.read<TeleprompterProvider>();
+      if (!mounted) return;
+      final provider = _provider!;
+      provider.addListener(_onProviderUpdate);
       _fontSize = provider.model.fontSize;
       _scrollSpeed = provider.model.scrollSpeed;
       
       if (provider.model.playMode == PlayMode.voiceControlled) {
-        await _requestPermissions(provider);
-      }
-      
-      if (provider.model.playMode == PlayMode.voiceControlled && 
-          provider.speechInitialized && 
-          !provider.speechService.isListening) {
-        await provider.startListeningForCommands();
+        final canListen = await _requestPermissions(provider);
+        if (canListen &&
+            provider.speechInitialized &&
+            !provider.speechService.isListening) {
+          await provider.startListeningForCommands();
+        }
       }
     });
   }
@@ -51,10 +61,21 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
   @override
   void dispose() {
     _hideControlsTimer?.cancel();
+    _provider?.removeListener(_onProviderUpdate);
     _hardwareScroll.onPageScroll = null;
     unawaited(_hardwareScroll.setEnabled(false));
+    unawaited(_provider?.exitTeleprompter());
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
+  }
+
+  void _onProviderUpdate() {
+    if (!mounted) return;
+    final isPlaying = _provider?.model.isPlaying ?? false;
+    if (isPlaying && !_wasPlaying && _showControls) {
+      _startAutoHideTimer();
+    }
+    _wasPlaying = isPlaying;
   }
 
   void _onHardwarePageScroll(String direction) {
@@ -86,19 +107,25 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
     _hideControlsTimer?.cancel();
   }
 
-  Future<void> _requestPermissions(TeleprompterProvider provider) async {
+  Future<bool> _requestPermissions(TeleprompterProvider provider) async {
     final micStatus = await Permission.microphone.request();
-    
+
     debugPrint('麦克风权限: $micStatus');
-    
+
     if (micStatus.isGranted) {
       if (!provider.speechInitialized) {
         final success = await provider.ensureSpeechInitialized();
         if (!success && mounted) {
           _showSpeechNotAvailableDialog(provider);
-          return;
+          return false;
         }
       }
+      return provider.speechInitialized;
+    } else if (micStatus.isPermanentlyDenied) {
+      if (mounted) {
+        _showPermissionPermanentlyDeniedDialog();
+      }
+      return false;
     } else {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -108,7 +135,48 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
           ),
         );
       }
+      return false;
     }
+  }
+
+  void _showPermissionPermanentlyDeniedDialog() {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.mic_off, color: Colors.orange),
+              SizedBox(width: 8),
+              Text('麦克风权限被禁用'),
+            ],
+          ),
+          content: const Text(
+            '麦克风权限已被永久拒绝，需要在 iOS 系统设置中手动开启。\n\n'
+            '设置路径：设置 → 隐私与安全性 → 麦克风 → 东方提词\n\n'
+            '开启后请重新进入此页面。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.pop(dialogContext);
+                if (mounted) Navigator.of(context).pop();
+              },
+              child: const Text('退出提词'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                Navigator.pop(dialogContext);
+                openAppSettings();
+              },
+              child: const Text('去设置'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
   
   void _showSpeechNotAvailableDialog(TeleprompterProvider provider) {
@@ -160,18 +228,8 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
   Widget build(BuildContext context) {
     return PopScope(
       canPop: true,
-      onPopInvokedWithResult: (didPop, result) async {
-        if (didPop) {
-          final provider = context.read<TeleprompterProvider>();
-          await provider.stopPlaying();
-        }
-      },
       child: Consumer<TeleprompterProvider>(
         builder: (context, provider, child) {
-          if (provider.model.isPlaying && _showControls) {
-            _startAutoHideTimer();
-          }
-          
           return Scaffold(
             backgroundColor: provider.model.backgroundColor,
             body: OrientationBuilder(
@@ -217,10 +275,14 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
             builder: (context, constraints) {
               final viewportH = constraints.maxHeight;
               final topPad = viewportH * 0.5;
-              provider.updateLayout(
-                textWidth: constraints.maxWidth,
-                viewportHeight: viewportH,
-              );
+              final textWidth = constraints.maxWidth;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted) return;
+                provider.updateLayout(
+                  textWidth: textWidth,
+                  viewportHeight: viewportH,
+                );
+              });
 
               return Transform(
                 transform: Matrix4.identity()
@@ -254,20 +316,42 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
       top: 16,
       left: 16,
       child: SafeArea(
-        child: GestureDetector(
-          onTap: _toggleControls,
-          child: Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.5),
-              shape: BoxShape.circle,
+        child: Row(
+          children: [
+            GestureDetector(
+              onTap: _toggleControls,
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.5),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  _showControls ? Icons.visibility_off : Icons.visibility,
+                  color: Colors.white,
+                  size: 24,
+                ),
+              ),
             ),
-            child: Icon(
-              _showControls ? Icons.visibility_off : Icons.visibility,
-              color: Colors.white,
-              size: 24,
+            const SizedBox(width: 12),
+            GestureDetector(
+              onTap: () {
+                Navigator.of(context).pop();
+              },
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.5),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  Icons.arrow_back,
+                  color: Colors.white,
+                  size: 24,
+                ),
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -308,11 +392,8 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
             _buildControlButton(
               icon: Icons.home,
               label: '返回',
-              onPressed: () async {
-                await provider.stopPlaying();
-                if (mounted) {
-                  Navigator.of(context).pop();
-                }
+              onPressed: () {
+                Navigator.of(context).pop();
               },
             ),
             if (provider.model.playMode == PlayMode.manual) ...[
@@ -419,8 +500,22 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
           color: Colors.white,
         ),
         onPressed: () async {
-          await provider.togglePlay();
-          
+          final started = await provider.togglePlay();
+          if (!started && mounted) {
+            final micStatus = await Permission.microphone.status;
+            if (!mounted) return;
+            if (micStatus.isPermanentlyDenied) {
+              _showPermissionPermanentlyDeniedDialog();
+            } else {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('请授予麦克风权限以使用语音控制'),
+                  backgroundColor: Colors.red,
+                ),
+              );
+            }
+          }
+
           if (provider.model.isPlaying) {
             _startAutoHideTimer();
           } else {
@@ -591,14 +686,16 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
           const SizedBox(height: 8),
           _buildMirrorButton(provider),
           const SizedBox(height: 6),
-          const Row(
+          Row(
             children: [
-              Icon(Icons.bluetooth, color: Colors.white54, size: 14),
-              SizedBox(width: 6),
+              const Icon(Icons.bluetooth, color: Colors.white54, size: 14),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  '音量键 / 蓝牙上一曲·下一曲：上下翻页',
-                  style: TextStyle(color: Colors.white54, fontSize: 10),
+                  Platform.isIOS
+                      ? '外接键盘方向键：上下翻页'
+                      : '音量键 / 蓝牙上一曲·下一曲：上下翻页',
+                  style: const TextStyle(color: Colors.white54, fontSize: 10),
                 ),
               ),
             ],

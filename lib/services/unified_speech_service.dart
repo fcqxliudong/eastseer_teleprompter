@@ -22,10 +22,12 @@ class UnifiedSpeechService {
   int _onlineClientErrorCount = 0;
   Timer? _onlineRestartTimer;
   bool _onlineRestartPending = false;
+  bool _fallbackInProgress = false;
   static const Duration _onlineRestartDelay = Duration(milliseconds: 700);
 
   Function(String)? onWordRecognized;
   Function()? onStartDetected;
+  Function()? onResumeDetected;
   Function()? onPauseDetected;
   Function()? onStopDetected;
   Function()? onResetDetected;
@@ -167,6 +169,7 @@ class UnifiedSpeechService {
       onWordRecognized?.call(words);
     };
     _onlineService.onStartDetected = () => onStartDetected?.call();
+    _onlineService.onResumeDetected = () => onResumeDetected?.call();
     _onlineService.onPauseDetected = () => onPauseDetected?.call();
     _onlineService.onStopDetected = () => onStopDetected?.call();
     _onlineService.onResetDetected = () => onResetDetected?.call();
@@ -244,6 +247,7 @@ class UnifiedSpeechService {
       onWordRecognized?.call(words);
     };
     _offlineService.onStartDetected = () => onStartDetected?.call();
+    _offlineService.onResumeDetected = () => onResumeDetected?.call();
     _offlineService.onPauseDetected = () => onPauseDetected?.call();
     _offlineService.onStopDetected = () => onStopDetected?.call();
     _offlineService.onResetDetected = () => onResetDetected?.call();
@@ -258,59 +262,79 @@ class UnifiedSpeechService {
   }
 
   Future<void> _fallbackToOffline() async {
+    if (_fallbackInProgress) return;
+    _fallbackInProgress = true;
     debugPrint('===== 降级到离线模式 =====');
     _cancelOnlineRestart();
 
-    await _onlineService.deactivate();
-    await _offlineService.disposeAsync();
+    try {
+      await _onlineService.deactivate();
+      await _offlineService.disposeAsync();
 
-    final offlineSuccess = await _initOffline();
-    if (offlineSuccess) {
-      _useOffline = true;
-      _isInitialized = true;
-      _onlineClientErrorCount = 0;
-      _onlineErrorCount = 0;
-      debugPrint('已切换到离线模式');
-      if (_isListening) {
-        await _offlineService.startListening();
+      final offlineSuccess = await _initOffline();
+      if (offlineSuccess) {
+        _useOffline = true;
+        _isInitialized = true;
+        _onlineClientErrorCount = 0;
+        _onlineErrorCount = 0;
+        debugPrint('已切换到离线模式');
+        if (_isListening) {
+          await _offlineService.startListening();
+        }
+      } else {
+        debugPrint('离线模式也不可用');
+        _isListening = false;
+        onError?.call('在线和离线语音识别都不可用');
       }
-    } else {
-      debugPrint('离线模式也不可用');
-      onError?.call('在线和离线语音识别都不可用');
+    } finally {
+      _fallbackInProgress = false;
     }
   }
 
-  Future<void> startListening() async {
+  Future<bool> startListening() async {
     if (!_isInitialized) {
       final success = await initialize();
       if (!success) {
         onError?.call(lastError.isNotEmpty ? lastError : '语音识别初始化失败');
-        return;
+        return false;
       }
     }
 
-    _isListening = true;
     _onlineErrorCount = 0;
     _onlineClientErrorCount = 0;
     _cancelOnlineRestart();
 
+    var started = false;
     if (_useOffline) {
       await _onlineService.deactivate();
-      await _offlineService.startListening();
+      started = await _offlineService.startListening();
     } else {
       await _offlineService.stopListening();
       try {
-        await _onlineService.startListening();
+        started = await _onlineService.startListening();
+        if (!started && _mode == SpeechMode.auto) {
+          debugPrint('尝试降级到离线模式...');
+          await _fallbackToOffline();
+          started = _offlineService.isListening;
+        } else if (!started) {
+          onError?.call(
+            lastError.isNotEmpty ? lastError : '在线语音监听启动失败',
+          );
+        }
       } catch (e) {
         debugPrint('在线监听启动失败: $e');
         if (_mode == SpeechMode.auto) {
           debugPrint('尝试降级到离线模式...');
           await _fallbackToOffline();
+          started = _offlineService.isListening;
         } else {
           onError?.call('在线语音监听启动失败: $e');
         }
       }
     }
+
+    _isListening = started;
+    return started;
   }
 
   Future<void> stopListening() async {
@@ -330,7 +354,6 @@ class UnifiedSpeechService {
 
   void dispose() {
     _cancelOnlineRestart();
-    _offlineService.dispose();
-    _onlineService.dispose();
+    unawaited(disposeAsync());
   }
 }

@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:provider/provider.dart';
+import '../providers/teleprompter_provider.dart';
 import '../services/unified_speech_service.dart';
 import '../services/sherpa_model_manager.dart';
 
@@ -24,6 +26,10 @@ class _SpeechTestScreenState extends State<SpeechTestScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await context.read<TeleprompterProvider>().speechService.stopListening();
+    });
     _refreshOfflineModelStatus();
   }
 
@@ -54,6 +60,13 @@ class _SpeechTestScreenState extends State<SpeechTestScreen> {
       setState(() {
         _recognizedTexts.add('检测到指令: 开始播放');
         _status = '检测到: 开始播放';
+      });
+    };
+
+    _speechService.onResumeDetected = () {
+      setState(() {
+        _recognizedTexts.add('检测到指令: 继续播放');
+        _status = '检测到: 继续播放';
       });
     };
 
@@ -161,10 +174,13 @@ class _SpeechTestScreenState extends State<SpeechTestScreen> {
         return;
       }
 
-      await _speechService.startListening();
+      final started = await _speechService.startListening();
       setState(() {
-        _isListening = true;
-        _status = '正在监听...';
+        _isListening = started;
+        _status = started ? '正在监听...' : '监听启动失败';
+        if (!started) {
+          _error = _speechService.lastError;
+        }
       });
     }
   }

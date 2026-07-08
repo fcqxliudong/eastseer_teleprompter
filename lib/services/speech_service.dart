@@ -8,11 +8,13 @@ class SpeechService {
   String _lastError = '';
   String _lastStatus = '';
   bool _callbacksActive = false;
+  String? _listenLocaleId;
   DateTime _lastListenStart = DateTime.fromMillisecondsSinceEpoch(0);
   static const Duration _minRestartGap = Duration(milliseconds: 400);
   
   Function(String)? onWordRecognized;
   Function()? onStartDetected;
+  Function()? onResumeDetected;
   Function()? onPauseDetected;
   Function()? onStopDetected;
   Function()? onResetDetected;
@@ -59,6 +61,7 @@ class SpeechService {
       if (_isInitialized) {
         _lastError = '';
         _callbacksActive = true;
+        _listenLocaleId = await _resolveChineseLocaleId();
       } else {
         _lastError = '此设备不支持在线语音识别，请改用「自动」或「离线」模式';
       }
@@ -85,16 +88,93 @@ class SpeechService {
     for (final t in transient) {
       if (lower.contains(t)) return false;
     }
+    const blocking = [
+      'error_audio',
+      'error_network',
+      'error_insufficient_permissions',
+      'not authorized',
+      'permission',
+      'denied',
+    ];
+    for (final b in blocking) {
+      if (lower.contains(b)) return true;
+    }
     return permanent;
   }
 
-  Future<void> startListening() async {
+  /// 优先选用中文语音识别 locale，避免系统默认走英文。
+  Future<String?> _resolveChineseLocaleId() async {
+    final locales = await _speech.locales();
+    final system = await _speech.systemLocale();
+
+    debugPrint(
+      '系统语音识别 locale: ${system?.localeId} (${system?.name})',
+    );
+    for (final locale in locales) {
+      debugPrint('可用语音识别 locale: ${locale.localeId} (${locale.name})');
+    }
+
+    bool isChinese(String id) {
+      final normalized = id.replaceAll('-', '_').toLowerCase();
+      return normalized.startsWith('zh') || normalized.startsWith('cmn');
+    }
+
+    String? matchFromList(Iterable<String> candidates) {
+      final exact = {for (final l in locales) l.localeId: l.localeId};
+      final normalized = {
+        for (final l in locales)
+          l.localeId.replaceAll('-', '_').toLowerCase(): l.localeId,
+      };
+      for (final candidate in candidates) {
+        if (exact.containsKey(candidate)) return candidate;
+        final key = candidate.replaceAll('-', '_').toLowerCase();
+        if (normalized.containsKey(key)) return normalized[key];
+      }
+      return null;
+    }
+
+    if (system != null && isChinese(system.localeId)) {
+      debugPrint('使用系统中文 locale: ${system.localeId}');
+      return system.localeId;
+    }
+
+    const preferredChinese = [
+      'zh_CN',
+      'zh-CN',
+      'zh-Hans-CN',
+      'zh-Hans',
+      'zh_TW',
+      'zh-TW',
+      'zh-Hant-TW',
+      'zh-Hant',
+      'cmn-Hans-CN',
+      'cmn-Hant-TW',
+    ];
+
+    final preferred = matchFromList(preferredChinese);
+    if (preferred != null) {
+      debugPrint('选用中文语音识别 locale: $preferred');
+      return preferred;
+    }
+
+    for (final locale in locales) {
+      if (isChinese(locale.localeId)) {
+        debugPrint('选用中文语音识别 locale: ${locale.localeId}');
+        return locale.localeId;
+      }
+    }
+
+    debugPrint('未找到中文 locale，回退系统默认: ${system?.localeId}');
+    return system?.localeId;
+  }
+
+  Future<bool> startListening() async {
     if (!_isInitialized) {
       debugPrint('语音识别未初始化，尝试初始化...');
       final success = await initialize();
       if (!success) {
         debugPrint('语音识别初始化失败: $_lastError');
-        return;
+        return false;
       }
     }
     
@@ -111,7 +191,8 @@ class SpeechService {
 
     _lastRecognizedWords = '';
     _lastError = '';
-    debugPrint('开始语音监听...');
+    _listenLocaleId ??= await _resolveChineseLocaleId();
+    debugPrint('开始语音监听... localeId=$_listenLocaleId');
     
     try {
       await _speech.listen(
@@ -128,7 +209,7 @@ class SpeechService {
         
         if (_checkExactCommand(words, '继续播放')) {
           debugPrint('检测到指令: 继续播放');
-          onStartDetected?.call();
+          onResumeDetected?.call();
           _lastRecognizedWords = words;
           return;
         }
@@ -165,12 +246,15 @@ class SpeechService {
         partialResults: true,
         cancelOnError: false,
         listenMode: stt.ListenMode.dictation,
+        localeId: _listenLocaleId,
       ),
     );
     _lastListenStart = DateTime.now();
+    return _speech.isListening;
     } catch (e) {
       debugPrint('语音监听启动失败: $e');
       _lastError = '语音识别启动失败';
+      return false;
     }
   }
 
@@ -201,11 +285,13 @@ class SpeechService {
     await stopListening();
     onWordRecognized = null;
     onStartDetected = null;
+    onResumeDetected = null;
     onPauseDetected = null;
     onStopDetected = null;
     onResetDetected = null;
     onSpeechEnd = null;
     onError = null;
+    _listenLocaleId = null;
     _isInitialized = false;
     debugPrint('在线语音识别已停用');
   }
