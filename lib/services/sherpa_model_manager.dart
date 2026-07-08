@@ -370,9 +370,20 @@ class SherpaModelManager {
       await sink.close();
 
       onProgress?.call(0.7, '解压模型文件...');
-      final compressed = await tempFile.readAsBytes();
-      await tempFile.delete();
-      final decompressed = BZip2Decoder().decodeBytes(compressed);
+      late final List<int> decompressed;
+      try {
+        final compressed = await tempFile.readAsBytes();
+        await tempFile.delete();
+        decompressed = BZip2Decoder().decodeBytes(compressed);
+      } catch (e) {
+        debugPrint('模型解压失败(可能内存不足): $e');
+        if (await tempFile.exists()) {
+          await tempFile.delete();
+        }
+        onProgress?.call(0, '解压失败，请关闭其他应用后重试');
+        return false;
+      }
+
       final archive = TarDecoder().decodeBytes(decompressed);
 
       final requiredNames = manifest.files.map((f) => f.name).toSet();

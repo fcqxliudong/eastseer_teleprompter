@@ -13,10 +13,10 @@ import UIKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
-    let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "AssetCopyPlugin")!
+    let messenger = engineBridge.applicationRegistrar.messenger()
     let channel = FlutterMethodChannel(
       name: "com.eastseer.teleprompter/asset_copy",
-      binaryMessenger: registrar.messenger()
+      binaryMessenger: messenger
     )
 
     channel.setMethodCallHandler { call, result in
@@ -55,14 +55,42 @@ import UIKit
     return FlutterDartProject.lookupKey(forAsset: assetPath)
   }
 
-  private static func assetExists(assetPath: String) -> Bool {
+  /// 解析 Flutter 打包进 App 的 asset 物理路径（Debug/Release 目录结构不同）。
+  private static func resolveAssetPath(_ assetPath: String) -> String? {
     let key = lookupAssetKey(assetPath)
-    return Bundle.main.path(forResource: key, ofType: nil) != nil
+
+    if let path = Bundle.main.path(forResource: key, ofType: nil) {
+      return path
+    }
+
+    let parts = key.split(separator: "/").map(String.init)
+    if let filename = parts.last, parts.count > 1 {
+      let directory = parts.dropLast().joined(separator: "/")
+      if let path = Bundle.main.path(forResource: filename, ofType: nil, inDirectory: directory) {
+        return path
+      }
+    }
+
+    let bundlePath = Bundle.main.bundlePath
+    let candidates = [
+      "\(bundlePath)/\(key)",
+      "\(bundlePath)/Frameworks/App.framework/\(key)",
+      "\(bundlePath)/Frameworks/App.framework/flutter_assets/\(assetPath)",
+    ]
+    for candidate in candidates {
+      if FileManager.default.fileExists(atPath: candidate) {
+        return candidate
+      }
+    }
+    return nil
+  }
+
+  private static func assetExists(assetPath: String) -> Bool {
+    return resolveAssetPath(assetPath) != nil
   }
 
   private static func copyAssetStreaming(assetPath: String, destPath: String) throws {
-    let key = lookupAssetKey(assetPath)
-    guard let sourcePath = Bundle.main.path(forResource: key, ofType: nil) else {
+    guard let sourcePath = resolveAssetPath(assetPath) else {
       throw NSError(
         domain: "AssetCopy",
         code: 1,

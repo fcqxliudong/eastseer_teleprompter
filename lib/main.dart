@@ -1,17 +1,31 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'providers/teleprompter_provider.dart';
 import 'screens/home_screen.dart';
 
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  
-  FlutterError.onError = (details) {
-    debugPrint('Flutter Error: ${details.exception}');
-    debugPrint('Stack trace: ${details.stack}');
-  };
-  
-  runApp(const TeleprompterApp());
+void main() {
+  runZonedGuarded(() async {
+    WidgetsFlutterBinding.ensureInitialized();
+
+    FlutterError.onError = (details) {
+      FlutterError.presentError(details);
+      debugPrint('Flutter Error: ${details.exception}');
+      debugPrint('Stack trace: ${details.stack}');
+    };
+
+    PlatformDispatcher.instance.onError = (error, stack) {
+      debugPrint('Async Error: $error');
+      debugPrint('Stack trace: $stack');
+      return true;
+    };
+
+    runApp(const TeleprompterApp());
+  }, (error, stack) {
+    debugPrint('Zone Error: $error');
+    debugPrint('Stack trace: $stack');
+  });
 }
 
 class TeleprompterApp extends StatelessWidget {
