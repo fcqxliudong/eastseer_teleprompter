@@ -10,7 +10,7 @@ class SpeechService {
   bool _callbacksActive = false;
   String? _listenLocaleId;
   DateTime _lastListenStart = DateTime.fromMillisecondsSinceEpoch(0);
-  static const Duration _minRestartGap = Duration(milliseconds: 400);
+  static const Duration _minRestartGap = Duration(milliseconds: 250);
   
   Function(String)? onWordRecognized;
   Function()? onStartDetected;
@@ -181,7 +181,7 @@ class SpeechService {
     if (_speech.isListening) {
       debugPrint('正在监听，先停止...');
       await _speech.stop();
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await Future<void>.delayed(const Duration(milliseconds: 120));
     }
 
     final sinceLast = DateTime.now().difference(_lastListenStart);

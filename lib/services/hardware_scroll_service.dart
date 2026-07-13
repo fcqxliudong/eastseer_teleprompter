@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// 蓝牙/音量键等硬件按键翻页（Android 原生拦截音量键，Flutter 监听方向键）。
+/// 蓝牙/音量键等硬件按键翻页（Android/iOS 原生拦截音量键，Flutter 监听方向键）。
 class HardwareScrollService {
   HardwareScrollService._();
   static final HardwareScrollService instance = HardwareScrollService._();
@@ -52,8 +52,10 @@ class HardwareScrollService {
   Future<void> setEnabled(bool enabled) async {
     if (_enabled == enabled) return;
 
+    final nativeIntercept = Platform.isAndroid || Platform.isIOS;
+
     if (enabled) {
-      if (Platform.isAndroid) {
+      if (nativeIntercept) {
         _invokeChannel.setMethodCallHandler((call) async {
           if (call.method == 'pageScroll' && call.arguments is String) {
             final dir = call.arguments as String;
@@ -64,14 +66,14 @@ class HardwareScrollService {
           return null;
         });
         await _controlChannel.invokeMethod<void>('setEnabled', {'enabled': true});
-        debugPrint('[硬件翻页] Android 拦截已开启');
+        debugPrint('[硬件翻页] 原生音量键拦截已开启');
       }
       HardwareKeyboard.instance.addHandler(_handleKeyEvent);
       _enabled = true;
     } else {
       _enabled = false;
       HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
-      if (Platform.isAndroid) {
+      if (nativeIntercept) {
         _invokeChannel.setMethodCallHandler(null);
         try {
           await _controlChannel.invokeMethod<void>(

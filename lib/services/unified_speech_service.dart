@@ -23,7 +23,8 @@ class UnifiedSpeechService {
   Timer? _onlineRestartTimer;
   bool _onlineRestartPending = false;
   bool _fallbackInProgress = false;
-  static const Duration _onlineRestartDelay = Duration(milliseconds: 700);
+  // 在线识别结束后尽快重启监听，缩短「不采音」死区，避免间隙里说的话被丢掉。
+  static const Duration _onlineRestartDelay = Duration(milliseconds: 300);
 
   Function(String)? onWordRecognized;
   Function()? onStartDetected;

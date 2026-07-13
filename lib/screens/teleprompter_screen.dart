@@ -300,7 +300,7 @@ class _TeleprompterScreenState extends State<TeleprompterScreen> {
                       height: 1.8,
                       fontWeight: FontWeight.normal,
                     ),
-                    textAlign: TextAlign.center,
+                    textAlign: TextAlign.left,
                   ),
                 ),
               );

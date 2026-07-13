@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../models/teleprompter_model.dart';
+import '../services/pinyin_tokenizer.dart';
 import '../services/script_aligner.dart';
 import '../services/speech_service.dart';
 import '../services/unified_speech_service.dart';
@@ -33,8 +34,8 @@ class TeleprompterProvider extends ChangeNotifier {
   static const double _maxScrollStepPerFrame = 30.0;
   static const double _minScrollStepPerFrame = 0.4;
 
-  // 识别到的文字停在屏幕上的纵向位置（0=顶，0.5=正中，0.35≈中上部）
-  static const double _readLineAnchorRatio = 0.35;
+  // 识别到的文字停在屏幕上的纵向位置（0=顶，0.5=正中）。跟读时保持匹配行居中。
+  static const double _readLineAnchorRatio = 0.5;
 
   // 语音停顿超过该时长则保持画面不动，再次说话才继续滚动
   static const Duration _voiceHoldAfterSilence = Duration(milliseconds: 700);
@@ -42,6 +43,19 @@ class TeleprompterProvider extends ChangeNotifier {
 
   // 对齐时只取识别文本最近这么多字，避免用累积长文本匹配
   static const int _recentTailChars = 18;
+
+  // 连续多少次近距匹配失败才判定为「掉队」并触发大范围追赶匹配。
+  // 画面已限为每次最多滚一行，可更早触发追赶。
+  static const int _recoverAfterMisses = 2;
+  // 追赶所需的最小连续命中长度（越低越容易咬合回来，略易误匹配）
+  static const int _recoverMinMatch = 4;
+  int _alignMissCount = 0;
+
+  // 文稿 token 缓存：汉字优先匹配，拼音回退匹配（抗同音字）。
+  // 两个列表长度一致、下标即「干净字符下标」，与 _voiceProgress 一致。
+  String _tokenizedFor = '\u0000';
+  List<String> _scriptHanziTokens = const [];
+  List<String> _scriptPinyinTokens = const [];
 
   static const _fillerWords = [
     '嗯嗯',
@@ -349,6 +363,18 @@ class TeleprompterProvider extends ChangeNotifier {
     return result;
   }
 
+  /// 按当前文稿构建（并缓存）汉字/拼音 token 列表，供混合匹配使用。
+  void _ensureScriptTokens(String fullText) {
+    if (_tokenizedFor == fullText &&
+        _scriptHanziTokens.length == _scriptPinyinTokens.length) {
+      return;
+    }
+    final clean = ScriptAligner.normalize(fullText);
+    _scriptHanziTokens = clean.split('');
+    _scriptPinyinTokens = PinyinTokenizer.tokenize(clean);
+    _tokenizedFor = fullText;
+  }
+
   /// 取识别文本最后 [maxChars] 个字符，作为「最近说的内容」。
   String _recentTail(String text, int maxChars) {
     final t = text.trim();
@@ -371,10 +397,59 @@ class TeleprompterProvider extends ChangeNotifier {
 
     // 只用最近说的一小段去定位当前位置；用累积长文本匹配既慢又会跳位
     final recent = _recentTail(cleaned, _recentTailChars);
-    final progress = ScriptAligner.align(recent, fullText, _voiceProgress);
+    _ensureScriptTokens(fullText);
+
+    final recentClean = ScriptAligner.normalize(recent);
+    final spokenHanzi = recentClean.split('');
+    final spokenPinyin = PinyinTokenizer.tokenize(recentClean);
+
+    // 常规「近距匹配」：先按汉字精确匹配（更准），对不上再用拼音回退（抗同音字）。
+    var progress = ScriptAligner.alignTokens(
+      spokenHanzi,
+      _scriptHanziTokens,
+      _voiceProgress,
+    );
     if (progress <= _voiceProgress) {
-      debugPrint('语音对齐未前进: "$cleaned" @$_voiceProgress');
-      return;
+      progress = ScriptAligner.alignTokens(
+        spokenPinyin,
+        _scriptPinyinTokens,
+        _voiceProgress,
+      );
+    }
+
+    if (progress <= _voiceProgress) {
+      // 近距没匹配上：可能只是个别错字，也可能真的掉队了。
+      // 连续多次都对不上才认为掉队，去做一次「要求更强证据」的追赶匹配；
+      // 证据不足则原地不动，绝不因个别错字就大范围搜索导致跳页。
+      _alignMissCount++;
+      if (_alignMissCount < _recoverAfterMisses) {
+        debugPrint(
+          '语音对齐未前进($_alignMissCount/$_recoverAfterMisses): "$cleaned" @$_voiceProgress',
+        );
+        return;
+      }
+      var recovered = ScriptAligner.recoverTokens(
+        spokenHanzi,
+        _scriptHanziTokens,
+        _voiceProgress,
+        minMatch: _recoverMinMatch,
+      );
+      if (recovered <= _voiceProgress) {
+        recovered = ScriptAligner.recoverTokens(
+          spokenPinyin,
+          _scriptPinyinTokens,
+          _voiceProgress,
+          minMatch: _recoverMinMatch,
+        );
+      }
+      if (recovered <= _voiceProgress) {
+        debugPrint('追赶匹配未找到强匹配，保持不动 @$_voiceProgress');
+        return;
+      }
+      progress = recovered;
+      debugPrint('掉队追赶: 跳到 $progress');
+    } else {
+      _alignMissCount = 0;
     }
 
     // 识别到的位置必须在当前屏幕（可视范围）内，否则视为误匹配，不追。
@@ -384,6 +459,7 @@ class TeleprompterProvider extends ChangeNotifier {
     }
 
     _voiceProgress = progress;
+    _alignMissCount = 0;
     _lastVoiceActivity = DateTime.now();
     debugPrint(
       '语音对齐: 用于匹配="$recent" 进度=$progress/${ScriptAligner.normalize(fullText).length}',
@@ -419,12 +495,25 @@ class TeleprompterProvider extends ChangeNotifier {
       final maxOffset = scrollController.position.maxScrollExtent;
       final viewportHeight = scrollController.position.viewportDimension;
 
-      _voiceTargetOffset = _scrollOffsetForProgress(
+      final desired = _scrollOffsetForProgress(
         _voiceProgress,
         fullText,
         maxOffset,
         viewportHeight,
       );
+
+      // 语音跟读：每次匹配前进最多一行，绝不大范围跳屏；只前进不后退。
+      // 真正的行间平滑由 60fps 插值（_applyScrollStep）完成。
+      if (_model.playMode == PlayMode.voiceControlled) {
+        if (desired > _voiceTargetOffset) {
+          final maxAdvance = _voiceTargetOffset + _lineHeightPx();
+          _voiceTargetOffset =
+              (desired < maxAdvance ? desired : maxAdvance)
+                  .clamp(0.0, maxOffset);
+        }
+      } else {
+        _voiceTargetOffset = desired;
+      }
     }
 
     if (scrollController.hasClients) {
@@ -451,8 +540,9 @@ class TeleprompterProvider extends ChangeNotifier {
           .clamp(0.0, maxOffset);
     }
 
-    // 让识别到的文字停在中上部（比正中略靠上，便于往下看稿）
-    final target = dy - viewportHeight * _readLineAnchorRatio;
+    // 让识别到的整行落在屏幕正中（含半行修正，使行垂直居中）
+    final lineH = _lineHeightPx();
+    final target = dy - viewportHeight * _readLineAnchorRatio + lineH * 0.5;
     return _snapToLine(target.clamp(0.0, maxOffset), maxOffset: maxOffset);
   }
 
@@ -474,7 +564,7 @@ class TeleprompterProvider extends ChangeNotifier {
           fontWeight: FontWeight.normal,
         ),
       ),
-      textAlign: TextAlign.center,
+      textAlign: TextAlign.left,
       textDirection: TextDirection.ltr,
     )..layout(maxWidth: layoutWidth);
 
@@ -591,6 +681,7 @@ class TeleprompterProvider extends ChangeNotifier {
     _sessionTranscript = '';
     _voiceProgress = 0;
     _voiceTargetOffset = 0;
+    _alignMissCount = 0;
     _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
     _model = _model.copyWith(
       playMode: PlayMode.voiceControlled,
@@ -801,6 +892,7 @@ class TeleprompterProvider extends ChangeNotifier {
       _sessionTranscript = '';
       _voiceProgress = 0;
       _voiceTargetOffset = 0;
+      _alignMissCount = 0;
       _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
       if (scrollController.hasClients) {
         _withProgrammaticScroll(() {
@@ -874,6 +966,7 @@ class TeleprompterProvider extends ChangeNotifier {
     _isVoiceControlled = _model.playMode == PlayMode.voiceControlled;
     _voiceProgress = 0;
     _voiceTargetOffset = 0;
+    _alignMissCount = 0;
     _lastVoiceActivity = DateTime.fromMillisecondsSinceEpoch(0);
     if (scrollController.hasClients) {
       _withProgrammaticScroll(() {
